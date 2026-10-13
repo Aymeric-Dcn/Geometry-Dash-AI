@@ -13,11 +13,19 @@ a few attempts from each: it sees every part of a level early on, not only the b
 same trick as the random starts on the simulator). The path is only used to place checkpoints:
 the network never sees the actions of the blind agent.
 
+With --demos, the winning runs (the blind agent's, or with --clean the lazy bot's, which only press
+when they must: tools/clean_run.py) are also used as DEMONSTRATIONS (DQfD, Hester et
+al. 2018): while they are replayed, every step is recorded as the network would have seen it, the
+network is first trained to prefer the demonstrated action (imitation), then every RL batch mixes in
+some demonstrated moves. The network starts knowing roughly how to play instead of from scratch.
+Without --demos it learns on its own: compare the two.
+
 Levels are chosen by their number (1 = Stereo Madness ... 22 = Dash). Training levels must have a
 winning run (results/<level>/win.txt or results/runs/...); validation and test levels do not need one,
 so the network can be tested on levels the blind agent never beat (15, 17, 18, 19, 21, 22).
 """
 import argparse
+import os
 import random
 import time
 
@@ -55,9 +63,12 @@ def observe(env, held):
 class Course:
     """One official level: its known path and the checkpoints that can be placed along it."""
 
-    def __init__(self, env, level_id, need_path=True):
+    def __init__(self, env, level_id, need_path=True, record=False, clean=False):
+        """record: also record the demonstrations (the moves of a winning run, as the network would
+        have seen them). clean: take them from the lazy bot's run (results/clean/, possibly partial)
+        instead of the blind agent's. The checkpoints always come from the blind agent's complete run."""
         self.id, self.name = level_id, LEVELS[level_id]
-        self.checkpoints, self.bad, self.length = [], set(), 0
+        self.checkpoints, self.bad, self.length, self.demo = [], set(), 0, []
         path = find_win(self.name)
         if path is None:
             if need_path:
@@ -65,18 +76,42 @@ class Course:
                                  "(training levels need one; validation and test levels do not).")
             return
         self.actions = [int(c) for c in open(path).read().strip()]
+        demo_actions = self.actions
+        if record and clean:
+            clean_path = os.path.join("results", "clean", f"{self.name}.txt")
+            if not os.path.exists(clean_path):
+                raise SystemExit(f"No clean run for {self.name}: run  python -m tools.clean_run {level_id}  first.")
+            demo_actions = [int(c) for c in open(clean_path).read().strip()]
         env.load_level(level_id)
         env.normal_mode()
+        # 1. The blind agent's complete run: where checkpoints can be placed
         env.reset()
         states = [env.state]
         for a in self.actions:
             env.step(a)
             states.append(env.state)
-            if env.raw.dead or env.raw.won:
+            if env.state.dead or env.state.won:
                 break
         self.length = len(states) - 1
         cands = [env.make_checkpoint(i, self.actions, states) for i in range(60, self.length - 60, 45)]
         self.checkpoints = [c for c in dict.fromkeys(cands) if c is not None]
+        # 2. The demonstrations. The level is reopened first: right after a win (the run above), GD
+        # still reports "won" for a while even after a restart, and restarting a finished level can
+        # crash it. Only real wins count (env.state.won: the game also says ~100%).
+        if record:
+            env.load_level(level_id)
+            env.normal_mode()
+            env.reset()
+            s = observe(env, 0)
+            for a in demo_actions:
+                _, r, term, _, _ = env.step(a)
+                s2 = observe(env, a)
+                self.demo.append((s, a, r, s2, float(term)))
+                s = s2
+                if term:
+                    break
+            print(f"  {self.name}: {len(self.demo)} demonstrated moves"
+                  + (" (the demonstration died early!)" if env.state.dead else ""))
 
 
 def greedy_run(env, net, course, max_steps=8000):
@@ -105,14 +140,15 @@ def fmt(results, courses):
 def train(train_ids, valid_ids, test_ids, steps=300_000, gamma=0.98, lr=5e-4, lr_end=5e-5, batch=64,
           eps_end=0.02, eps_steps=60_000, target_every=1000, warmup=3000, eval_every=25_000,
           attempts_per_checkpoint=6, attempt_steps=600, start_from_zero=0.15, seed=0,
-          save="deep/dqn_real.npz", speed=20):
+          save="deep/dqn_real.npz", speed=20, demos=False, pretrain=20_000, demo_share=0.25,
+          margin=0.8, lambda_margin=1.0, clean=False):
     rng = np.random.default_rng(seed)
     random.seed(seed)
     t0 = time.time()
     env = RealGDEnv(speed=speed, max_fall=1.5)
     env.air_checkpoints = True
     print("Reading the known paths and placing the checkpoints...")
-    courses = [Course(env, i) for i in train_ids]
+    courses = [Course(env, i, record=demos, clean=clean) for i in train_ids]
     valid = [Course(env, i, need_path=False) for i in valid_ids]
     test = [Course(env, i, need_path=False) for i in test_ids]
     for c in courses:
@@ -122,6 +158,41 @@ def train(train_ids, valid_ids, test_ids, steps=300_000, gamma=0.98, lr=5e-4, lr
     target = MLP([SIZE, 128, 64, 2], seed=seed)
     target.copy_from(net)
     mem = Replay(150_000, SIZE)
+
+    def update(bs, ba, br, bs2, bd, n_demo, lr_now):
+        """One gradient step: TD error on the whole batch (Double DQN target, Huber), plus on the
+        demonstrated moves (the last n_demo of the batch) a large-margin loss: the demonstrated action
+        must beat the other one by at least `margin`, otherwise it is pushed up and the other down."""
+        n = len(ba)
+        a2 = net.forward(bs2).argmax(axis=1)
+        q2 = target.forward(bs2)[np.arange(n), a2]
+        y = br + gamma * (1.0 - bd) * q2
+        q = net.forward(bs, keep=True)
+        grad = np.zeros_like(q)
+        grad[np.arange(n), ba] = np.clip(q[np.arange(n), ba] - y, -1.0, 1.0) / n
+        if n_demo:
+            d = np.arange(n - n_demo, n)
+            other = 1 - ba[d]
+            violated = q[d, other] + margin > q[d, ba[d]]
+            grad[d[violated], other[violated]] += lambda_margin / n
+            grad[d[violated], ba[d][violated]] -= lambda_margin / n
+        net.backward(grad)
+        net.step(lr_now)
+
+    demo = None
+    if demos:
+        rows = [m for c in courses for m in c.demo]
+        demo = tuple(np.array([m[k] for m in rows], dtype=np.float32 if k != 1 else np.int64) for k in range(5))
+        print(f"{len(rows):,} demonstrated moves; imitation first ({pretrain:,} updates)...")
+        for k in range(pretrain):
+            idx = rng.integers(0, len(rows), batch)
+            update(*(x[idx] for x in demo), batch, lr)
+            if (k + 1) % target_every == 0:
+                target.copy_from(net)
+        target.copy_from(net)
+        tr = evaluate(env, net, courses)
+        print(f"after imitation, trained on: {fmt(tr, courses)}  ({(time.time() - t0) / 60:.1f} min)")
+        eps_steps = 1                                  # it already plays: little random exploration
     print(f"network: {SIZE} inputs -> 128 -> 64 -> 2, {net.n_params():,} weights ({time.time() - t0:.0f}s)")
 
     t, attempts, best_score = 0, 0, -1.0
@@ -156,16 +227,14 @@ def train(train_ids, valid_ids, test_ids, steps=300_000, gamma=0.98, lr=5e-4, lr
                 s = s2
                 t += 1
                 if t > warmup:
-                    bs, ba, br, bs2, bd = mem.sample(batch, rng)
-                    a2 = net.forward(bs2).argmax(axis=1)
-                    q2 = target.forward(bs2)[np.arange(batch), a2]
-                    y = br + gamma * (1.0 - bd) * q2
-                    q = net.forward(bs, keep=True)
-                    err = np.clip(q[np.arange(batch), ba] - y, -1.0, 1.0)
-                    grad = np.zeros_like(q)
-                    grad[np.arange(batch), ba] = err / batch
-                    net.backward(grad)
-                    net.step(lr + (lr_end - lr) * min(1.0, t / steps))
+                    lr_now = lr + (lr_end - lr) * min(1.0, t / steps)
+                    if demo is None:
+                        update(*mem.sample(batch, rng), 0, lr_now)
+                    else:                              # mix demonstrated moves into every batch
+                        n_demo = int(batch * demo_share)
+                        own = mem.sample(batch - n_demo, rng)
+                        idx = rng.integers(0, len(demo[0]), n_demo)
+                        update(*(np.concatenate([o, d[idx]]) for o, d in zip(own, demo)), n_demo, lr_now)
                 if t % target_every == 0:
                     target.copy_from(net)
                 if t % eval_every == 0:
@@ -199,7 +268,10 @@ def main():
     p.add_argument("--test", default="7", help="levels for the final result (never trained on, never used to pick)")
     p.add_argument("--steps", type=int, default=300_000)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--save", default="deep/dqn_real.npz")
+    p.add_argument("--save", default=None, help="default: deep/dqn_real.npz, or deep/dqn_real_demos.npz with --demos")
+    p.add_argument("--demos", action="store_true", help="learn from winning runs too (DQfD)")
+    p.add_argument("--clean", action="store_true",
+                   help="use the lazy bot's clean runs (results/clean/, tools/clean_run.py) instead of the blind agent's")
     p.add_argument("--eval", help="only evaluate this saved network on --test")
     args = p.parse_args()
     if args.eval:
@@ -214,7 +286,8 @@ def main():
     overlap = set(ids[0]) & (set(ids[1]) | set(ids[2]))
     if overlap:
         raise SystemExit(f"Levels {sorted(overlap)} are in the training set AND in validation/test.")
-    train(*ids, steps=args.steps, seed=args.seed, save=args.save)
+    save = args.save or ("deep/dqn_real" + ("_clean" if args.clean else "") + ("_demos" if args.demos else "") + ".npz")
+    train(*ids, steps=args.steps, seed=args.seed, save=save, demos=args.demos, clean=args.clean)
 
 
 if __name__ == "__main__":

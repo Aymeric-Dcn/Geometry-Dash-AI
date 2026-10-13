@@ -21,3 +21,6 @@ diag_*.txt
 *.tgz
 tq.new
 !sim/media/**
+
+demos_real.npz
+deep/dqn_real*.npz
