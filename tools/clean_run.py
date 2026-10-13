@@ -91,9 +91,22 @@ def clean_level(env, level_id, max_minutes):
     env.reset()
     path, states, cp = [], [env.state], None          # committed actions from the start, their states
     history = []                                      # (path, states, cp) before each commit, to go back
+    commit = COMMIT
     while True:
         base = path[cp.step:] if cp else list(path)       # kept actions after the checkpoint
-        found = search(env, cp, base, len(path), len(path) + SEGMENT, deadline)
+        try:
+            found = search(env, cp, base, len(path), len(path) + SEGMENT, deadline)
+        except RuntimeError as e:
+            # GD did not respawn exactly at this checkpoint (it happens at a few places of some
+            # levels): go back one segment and keep a shorter part, so the next checkpoint lands
+            # somewhere else
+            if not history or time.time() > deadline:
+                print(f"  {name}: checkpoint not reproducible ({e}); keeping the clean part")
+                return path, False
+            print(f"  {name}: checkpoint at step {cp.step} not reproducible, placing another one")
+            path, states, cp = history.pop()
+            commit = max(15, commit // 2 - 7)
+            continue
         if found is None:
             if history and time.time() < deadline:
                 # The part kept last time may lead into a dead end: go back one segment, search again
@@ -119,7 +132,8 @@ def clean_level(env, level_id, max_minutes):
                   f"({100 * sum(path) / len(path):.0f}% of the steps), {(time.time() - t0) / 60:.1f} min")
             return path, True
         history.append((list(path), list(states), cp))
-        keep = min(COMMIT, len(found))
+        keep = min(commit, len(found))
+        commit = COMMIT
         path += found[:keep]
         states += seg_states[:keep]
         new_cp = env.make_checkpoint(len(path) - 1, path, states)
@@ -146,7 +160,11 @@ def main():
             print(f"{name}: already done (results/clean/{name}.txt), skipped (--redo to search again)")
             continue
         print(f"{name}:")
-        path, complete = clean_level(env, level_id, args.max_minutes)
+        try:
+            path, complete = clean_level(env, level_id, args.max_minutes)
+        except (RuntimeError, OSError) as e:               # never lose the other levels
+            print(f"  {name}: failed ({e}), next level")
+            continue
         if not path:
             continue
         # Save first (a crash during the check must not lose the run), then check it from the start,
