@@ -2,6 +2,8 @@
 
 🇬🇧 English · 🇫🇷 [Français](README.fr.md)
 
+[![Tests](https://github.com/Aymeric-Dcn/Geometry-Dash-AI/actions/workflows/tests.yml/badge.svg)](https://github.com/Aymeric-Dcn/Geometry-Dash-AI/actions/workflows/tests.yml) [![Build Geode mod](https://github.com/Aymeric-Dcn/Geometry-Dash-AI/actions/workflows/build-mod.yml/badge.svg)](https://github.com/Aymeric-Dcn/Geometry-Dash-AI/actions/workflows/build-mod.yml)
+
 An agent that learns to beat **official Geometry Dash levels in the real game**, by trial and error,
 **without ever seeing the obstacles**. It only knows where it is in the level and how it is moving;
 everything else, it learns by dying.
@@ -49,6 +51,7 @@ docs/                results report and figures
 tools/               connection tests and debugging tools
 sim/                 the first experiments: a simplified Python copy of GD (cube only), random levels
 deep/                phase 2: a neural network (NumPy only) that sees the level, on the simulator
+tests/               unit tests, run by GitHub Actions on every push: python -m unittest discover -s tests -t .
 ```
 
 ## Getting started

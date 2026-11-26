@@ -2,6 +2,8 @@
 
 🇬🇧 [English](README.md) · 🇫🇷 Français
 
+[![Tests](https://github.com/Aymeric-Dcn/Geometry-Dash-AI/actions/workflows/tests.yml/badge.svg)](https://github.com/Aymeric-Dcn/Geometry-Dash-AI/actions/workflows/tests.yml) [![Build Geode mod](https://github.com/Aymeric-Dcn/Geometry-Dash-AI/actions/workflows/build-mod.yml/badge.svg)](https://github.com/Aymeric-Dcn/Geometry-Dash-AI/actions/workflows/build-mod.yml)
+
 Une IA qui apprend à finir **les niveaux officiels de Geometry Dash, dans le vrai jeu**, par essai-erreur,
 **sans jamais voir les obstacles**. Elle sait seulement où elle en est dans le niveau et comment elle bouge ;
 tout le reste, elle l'apprend en mourant.
@@ -50,6 +52,7 @@ docs/                rapport de résultats et figures
 tools/               tests de connexion et outils de débogage
 sim/                 les premières expériences : une copie simplifiée de GD en Python (cube seulement), niveaux aléatoires
 deep/                phase 2 : un réseau de neurones (NumPy uniquement) qui voit le niveau, sur le simulateur
+tests/               tests unitaires, lancés par GitHub Actions à chaque push : python -m unittest discover -s tests -t .
 ```
 
 ## Prise en main
